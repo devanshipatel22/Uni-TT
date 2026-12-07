@@ -203,8 +203,9 @@ export function TimetableEditorPage({
   const [timeTemplates, setTimeTemplates] = useState<any[]>([]);
   const [faculties, setFaculties] = useState<any[]>([]);
   const [venues, setVenues] = useState<any[]>([]);
+  const [schemes, setSchemes] = useState<any[]>([]);
   const [editingSlot, setEditingSlot] = useState<TimetableSlotItem | null>(null);
-  const [editForm, setEditForm] = useState({ day_of_week: "", time_slot_id: 0, faculty_id: 0, venue_id: 0 });
+  const [editForm, setEditForm] = useState({ day_of_week: "", time_slot_id: 0, faculty_id: 0, venue_id: 0, teaching_scheme_entry_id: 0 });
   const [conflictError, setConflictError] = useState<string[]>([]);
   const [softWarnings, setSoftWarnings] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
@@ -212,18 +213,20 @@ export function TimetableEditorPage({
 
   const loadVersionsAndMeta = async () => {
     if (!academicYearId) return;
-    const [vRes, pRes, tRes, fRes, venRes] = await Promise.all([
+    const [vRes, pRes, tRes, fRes, venRes, sRes] = await Promise.all([
       api.get("/timetables/versions", { params: { academic_year_id: academicYearId } }),
       api.get("/master/programs", { params: { academic_year_id: academicYearId } }),
       api.get("/master/time-templates"),
       api.get("/faculty"),
       api.get("/master/venues"),
+      api.get("/schemes", { params: { academic_year_id: academicYearId } }),
     ]);
     setVersions(vRes.data);
     setPrograms(pRes.data);
     setTimeTemplates(tRes.data);
     setFaculties(fRes.data);
     setVenues(venRes.data);
+    setSchemes(sRes.data);
 
     const verId = activeVersionId && vRes.data.some((v: any) => v.id === activeVersionId) ? activeVersionId : vRes.data[0]?.id;
     if (verId) setActiveVersionId(verId);
@@ -379,6 +382,7 @@ export function TimetableEditorPage({
                                       time_slot_id: s.time_slot_id,
                                       faculty_id: s.faculty_id,
                                       venue_id: s.venue_id,
+                                      teaching_scheme_entry_id: s.teaching_scheme_entry_id,
                                     });
                                     setConflictError([]);
                                   }}
@@ -416,6 +420,14 @@ export function TimetableEditorPage({
               </div>
             )}
             <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Subject</label>
+                <select value={editForm.teaching_scheme_entry_id} onChange={(e) => setEditForm({ ...editForm, teaching_scheme_entry_id: Number(e.target.value) })} className="w-full border rounded-lg px-3 py-2">
+                  {schemes.filter((sc) => sc.program_id === editingSlot.program_id).map((sc) => (
+                    <option key={sc.id} value={sc.id}>{sc.subject_code} - {sc.subject_name}</option>
+                  ))}
+                </select>
+              </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">Day</label>
                 <select value={editForm.day_of_week} onChange={(e) => setEditForm({ ...editForm, day_of_week: e.target.value })} className="w-full border rounded-lg px-3 py-2">

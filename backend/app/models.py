@@ -50,6 +50,7 @@ class Department(Base):
     id = Column(Integer, primary_key=True, index=True)
     code = Column(String(20), unique=True, nullable=False)  # CA, CS
     name = Column(String(150), unique=True, nullable=False)
+    head_name = Column(String(150), nullable=True)
     description = Column(Text, nullable=True)
     is_active = Column(Boolean, default=True)
 
@@ -61,6 +62,7 @@ class FacultyShift(Base):
     name = Column(String(100), unique=True, nullable=False)
     start_time = Column(String(10), nullable=False)  # HH:MM 24h e.g. "07:25"
     end_time = Column(String(10), nullable=False)    # HH:MM 24h e.g. "14:25"
+    working_days = Column(JSON, default=lambda: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"])
     description = Column(String(255), nullable=True)
     is_active = Column(Boolean, default=True)
 
@@ -185,6 +187,26 @@ class Faculty(Base):
     shift = relationship("FacultyShift")
 
 
+class TeachingSchemeUpload(Base):
+    __tablename__ = "teaching_scheme_uploads"
+
+    id = Column(Integer, primary_key=True, index=True)
+    academic_year_id = Column(Integer, ForeignKey("academic_years.id"), nullable=False)
+    department_id = Column(Integer, ForeignKey("departments.id"), nullable=False)
+    program_abbreviation = Column(String(40), nullable=False)
+    university_name = Column(String(200), nullable=True)
+    college_name = Column(String(200), nullable=True)
+    department_label = Column(String(200), nullable=True)
+    program_label = Column(String(200), nullable=True)
+    effective_from = Column(String(80), nullable=True)
+    worksheet_name = Column(String(120), nullable=False)
+    original_filename = Column(String(255), nullable=False)
+    file_path = Column(String(500), nullable=False)
+    uploaded_by = Column(String(80), nullable=True)
+    uploaded_at = Column(DateTime, default=datetime.utcnow)
+    summary_json = Column(JSON, default=dict)
+
+
 class TeachingSchemeEntry(Base):
     __tablename__ = "teaching_scheme_entries"
     __table_args__ = (
@@ -195,11 +217,28 @@ class TeachingSchemeEntry(Base):
     academic_year_id = Column(Integer, ForeignKey("academic_years.id"), nullable=False)
     department_id = Column(Integer, ForeignKey("departments.id"), nullable=False)
     program_id = Column(Integer, ForeignKey("programs.id"), nullable=False)
+    sr_no = Column(String(20), nullable=True)
     subject_code = Column(String(40), nullable=False, index=True)
     subject_name = Column(String(180), nullable=False)
+    short_name = Column(String(60), nullable=True)
+    category = Column(String(120), nullable=True)
     subject_type = Column(String(30), nullable=False)  # Theory, Practical, Tutorial, Project, Theory+Practical
-    weekly_theory_lectures = Column(Integer, default=0)
-    weekly_practical_hours = Column(Integer, default=0)
+    weekly_theory_lectures = Column(Integer, default=0)   # L.
+    weekly_tutorials = Column(Integer, default=0)         # T.
+    weekly_practical_hours = Column(Integer, default=0)   # P.
+    contact_hours = Column(Float, default=0.0)
+    credits = Column(Float, default=0.0)
+    cie_theory = Column(Float, default=0.0)
+    cie_practical = Column(Float, default=0.0)
+    ese_theory = Column(Float, default=0.0)
+    ese_practical = Column(Float, default=0.0)
+    total_marks = Column(Float, default=0.0)
+    is_elective_group = Column(Boolean, default=False)
+    upload_id = Column(Integer, ForeignKey("teaching_scheme_uploads.id", ondelete="SET NULL"), nullable=True)
+    formula_warnings = Column(JSON, default=list)
+    created_by = Column(String(80), nullable=True)
+    updated_by = Column(String(80), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     practical_batch_required = Column(Boolean, default=False)
     lecture_duration_mins = Column(Integer, default=50)
     practical_duration_mins = Column(Integer, default=100)
@@ -217,6 +256,7 @@ class TeachingSchemeEntry(Base):
     academic_year = relationship("AcademicYear")
     department = relationship("Department")
     program = relationship("Program")
+    upload = relationship("TeachingSchemeUpload")
     allocations = relationship("FacultySubjectAllocation", back_populates="scheme_entry", cascade="all, delete-orphan")
     batches = relationship("StudentBatch", back_populates="scheme_entry", cascade="all, delete-orphan")
 

@@ -20,6 +20,7 @@ from app.models import (
     FacultyShift,
     FacultySubjectAllocation,
     Program,
+    StudentBatch,
     TeachingSchemeEntry,
     TimeSlot,
     TimeSlotTemplate,
@@ -301,6 +302,7 @@ def import_mapped_records(
     academic_year_id: Optional[int] = None,
     department_id: Optional[int] = None,
     program_id: Optional[int] = None,
+    import_mode: str = "upsert",
 ) -> Dict[str, Any]:
     """
     Validate and import rows from dataframe using explicit column_mapping.
@@ -360,6 +362,12 @@ def import_mapped_records(
                     continue
                 seen_keys.add(name.lower())
                 existing = db.query(FacultyShift).filter(FacultyShift.name == name).first()
+                if existing and import_mode == "add_new":
+                    errors.append({"row": row_num, "field": "name", "value": name, "error": "Shift already exists (Add New mode)."})
+                    continue
+                if not existing and import_mode == "update_existing":
+                    errors.append({"row": row_num, "field": "name", "value": name, "error": "Shift not found to update (Update Existing mode)."})
+                    continue
                 if existing:
                     existing.start_time = st
                     existing.end_time = et
@@ -396,6 +404,12 @@ def import_mapped_records(
                 working_days = [d.strip() for d in days_raw.split(",") if d.strip()] if days_raw else ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
                 existing = db.query(Faculty).filter(Faculty.faculty_code == fcode).first()
+                if existing and import_mode == "add_new":
+                    errors.append({"row": row_num, "field": "faculty_code", "value": fcode, "error": "Faculty ID already exists (Add New mode)."})
+                    continue
+                if not existing and import_mode == "update_existing":
+                    errors.append({"row": row_num, "field": "faculty_code", "value": fcode, "error": "Faculty ID not found to update (Update Existing mode)."})
+                    continue
                 if existing:
                     existing.name = fname
                     existing.email = get_val(row, "email") or existing.email
@@ -442,6 +456,12 @@ def import_mapped_records(
                     vtype = "Classroom"
 
                 existing = db.query(Venue).filter(Venue.venue_code == vcode).first()
+                if existing and import_mode == "add_new":
+                    errors.append({"row": row_num, "field": "venue_code", "value": vcode, "error": "Venue ID already exists (Add New mode)."})
+                    continue
+                if not existing and import_mode == "update_existing":
+                    errors.append({"row": row_num, "field": "venue_code", "value": vcode, "error": "Venue ID not found to update (Update Existing mode)."})
+                    continue
                 if existing:
                     existing.name = get_val(row, "name")
                     existing.building = get_val(row, "building")
@@ -499,6 +519,12 @@ def import_mapped_records(
                     )
                     .first()
                 )
+                if existing and import_mode == "add_new":
+                    errors.append({"row": row_num, "field": "abbreviation", "value": f"{abbr} S{sem}", "error": "Program already exists (Add New mode)."})
+                    continue
+                if not existing and import_mode == "update_existing":
+                    errors.append({"row": row_num, "field": "abbreviation", "value": f"{abbr} S{sem}", "error": "Program not found to update (Update Existing mode)."})
+                    continue
                 if existing:
                     existing.name = get_val(row, "name")
                     existing.degree_level = get_val(row, "degree_level")
@@ -567,6 +593,12 @@ def import_mapped_records(
                     )
                     .first()
                 )
+                if existing and import_mode == "add_new":
+                    errors.append({"row": row_num, "field": "subject_code", "value": scode, "error": "Subject already exists for program & academic year (Add New mode)."})
+                    continue
+                if not existing and import_mode == "update_existing":
+                    errors.append({"row": row_num, "field": "subject_code", "value": scode, "error": "Subject not found to update (Update Existing mode)."})
+                    continue
                 fields_data = {
                     "academic_year_id": academic_year_id,
                     "department_id": prog_obj.department_id,
@@ -913,4 +945,242 @@ def export_timetable_pdf(db: Session, version_id: int, program_id: Optional[int]
     )
     elements.append(tbl)
     doc.build(elements)
+    return out_path
+
+
+def preview_import_diff(
+    db: Session,
+    module_type: str,
+    df: pd.DataFrame,
+    column_mapping: Dict[str, str],
+    academic_year_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    program_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compare incoming spreadsheet rows against existing DB records using unique keys
+    and return a field-level diff table (Field | Existing Value | New Value) before updating.
+    """
+    def get_val(row: pd.Series, sys_field: str) -> str:
+        excel_col = column_mapping.get(sys_field)
+        if not excel_col or excel_col not in row:
+            return ""
+        return str(row[excel_col]).strip()
+
+    if not academic_year_id:
+        active_ay = db.query(AcademicYear).filter(AcademicYear.is_active == True).first()
+        academic_year_id = active_ay.id if active_ay else None
+
+    depts = {d.name.lower(): d for d in db.query(Department).all()}
+    for d in db.query(Department).all():
+        depts[d.code.lower()] = d
+    shifts = {s.name.lower(): s for s in db.query(FacultyShift).all()}
+
+    items: List[Dict[str, Any]] = []
+    for idx, row in df.iterrows():
+        row_num = idx + 2
+        if module_type == "faculty_master":
+            fcode = get_val(row, "faculty_code")
+            if not fcode:
+                continue
+            existing = db.query(Faculty).filter(Faculty.faculty_code == fcode).first()
+            new_name = get_val(row, "name")
+            new_shift = get_val(row, "shift")
+            new_emp = "Part-Time" if "part" in get_val(row, "employment_type").lower() else "Full-Time"
+            new_dept = get_val(row, "department")
+            if not existing:
+                items.append({"row": row_num, "key": fcode, "action": "CREATE", "changes": [{"field": "Faculty Name", "existing": "—", "new": new_name}]})
+            else:
+                changes = []
+                if new_name and new_name != existing.name:
+                    changes.append({"field": "Faculty Name", "existing": existing.name, "new": new_name})
+                old_shift = existing.shift.name if existing.shift else ""
+                if new_shift and new_shift.lower() != old_shift.lower():
+                    changes.append({"field": "Shift", "existing": old_shift or "Unassigned", "new": new_shift})
+                if get_val(row, "employment_type") and new_emp != existing.employment_type:
+                    changes.append({"field": "Employment Type", "existing": existing.employment_type, "new": new_emp})
+                old_dept = existing.department.name if existing.department else ""
+                if new_dept and new_dept.lower() not in (old_dept.lower(), (existing.department.code.lower() if existing.department else "")):
+                    changes.append({"field": "Department", "existing": old_dept, "new": new_dept})
+                items.append({"row": row_num, "key": fcode, "action": "UPDATE" if changes else "UNCHANGED", "changes": changes})
+
+        elif module_type == "venue_master":
+            vcode = get_val(row, "venue_code")
+            if not vcode:
+                continue
+            existing = db.query(Venue).filter(Venue.venue_code == vcode).first()
+            if not existing:
+                items.append({"row": row_num, "key": vcode, "action": "CREATE", "changes": [{"field": "Venue Name", "existing": "—", "new": get_val(row, "name")}]})
+            else:
+                changes = []
+                if get_val(row, "name") and get_val(row, "name") != existing.name:
+                    changes.append({"field": "Venue Name", "existing": existing.name, "new": get_val(row, "name")})
+                new_cap = _to_int(get_val(row, "seating_capacity"), existing.seating_capacity)
+                if new_cap != existing.seating_capacity:
+                    changes.append({"field": "Seating Capacity", "existing": str(existing.seating_capacity), "new": str(new_cap)})
+                if get_val(row, "floor") and get_val(row, "floor") != existing.floor:
+                    changes.append({"field": "Floor", "existing": existing.floor, "new": get_val(row, "floor")})
+                items.append({"row": row_num, "key": vcode, "action": "UPDATE" if changes else "UNCHANGED", "changes": changes})
+
+        elif module_type == "teaching_scheme":
+            scode = get_val(row, "subject_code")
+            if not scode:
+                continue
+            prog_obj = db.query(Program).filter(Program.id == program_id).first() if program_id else None
+            if not prog_obj:
+                pname = get_val(row, "program")
+                sem = _to_int(get_val(row, "semester"), 1)
+                sec = get_val(row, "section") or "A"
+                prog_obj = db.query(Program).filter(
+                    Program.academic_year_id == academic_year_id,
+                    (Program.name.ilike(pname) | Program.abbreviation.ilike(pname)),
+                    Program.semester == sem,
+                    Program.section == sec,
+                ).first()
+            existing = (
+                db.query(TeachingSchemeEntry)
+                .filter(
+                    TeachingSchemeEntry.academic_year_id == academic_year_id,
+                    TeachingSchemeEntry.program_id == prog_obj.id,
+                    TeachingSchemeEntry.subject_code == scode,
+                )
+                .first()
+                if prog_obj else None
+            )
+            if not existing:
+                items.append({"row": row_num, "key": scode, "action": "CREATE", "changes": [{"field": "Subject Name", "existing": "—", "new": get_val(row, "subject_name")}]})
+            else:
+                changes = []
+                if get_val(row, "subject_name") and get_val(row, "subject_name") != existing.subject_name:
+                    changes.append({"field": "Subject Name", "existing": existing.subject_name, "new": get_val(row, "subject_name")})
+                nl = _to_int(get_val(row, "weekly_theory_lectures"), existing.weekly_theory_lectures)
+                if nl != existing.weekly_theory_lectures:
+                    changes.append({"field": "Weekly Theory", "existing": str(existing.weekly_theory_lectures), "new": str(nl)})
+                np = _to_int(get_val(row, "weekly_practical_hours"), existing.weekly_practical_hours)
+                if np != existing.weekly_practical_hours:
+                    changes.append({"field": "Weekly Practical", "existing": str(existing.weekly_practical_hours), "new": str(np)})
+                items.append({"row": row_num, "key": scode, "action": "UPDATE" if changes else "UNCHANGED", "changes": changes})
+
+        elif module_type == "program_master":
+            abbr = get_val(row, "abbreviation")
+            sem = _to_int(get_val(row, "semester"), 1)
+            sec = get_val(row, "section") or "A"
+            dname = get_val(row, "department")
+            dept = depts.get(dname.lower()) if dname else None
+            existing = (
+                db.query(Program)
+                .filter(
+                    Program.academic_year_id == academic_year_id,
+                    Program.department_id == dept.id,
+                    Program.abbreviation == abbr,
+                    Program.semester == sem,
+                    Program.section == sec,
+                )
+                .first()
+                if dept else None
+            )
+            key = f"{abbr} S{sem} {sec}"
+            if not existing:
+                items.append({"row": row_num, "key": key, "action": "CREATE", "changes": [{"field": "Program Name", "existing": "—", "new": get_val(row, "name")}]})
+            else:
+                changes = []
+                if get_val(row, "name") and get_val(row, "name") != existing.name:
+                    changes.append({"field": "Program Name", "existing": existing.name, "new": get_val(row, "name")})
+                ns = _to_int(get_val(row, "student_strength"), existing.student_strength)
+                if ns != existing.student_strength:
+                    changes.append({"field": "Student Strength", "existing": str(existing.student_strength), "new": str(ns)})
+                items.append({"row": row_num, "key": key, "action": "UPDATE" if changes else "UNCHANGED", "changes": changes})
+
+    return {
+        "module_type": module_type,
+        "summary": {
+            "create": sum(1 for i in items if i["action"] == "CREATE"),
+            "update": sum(1 for i in items if i["action"] == "UPDATE"),
+            "unchanged": sum(1 for i in items if i["action"] == "UNCHANGED"),
+        },
+        "items": items,
+    }
+
+
+def export_master_data_excel(
+    db: Session,
+    module_type: str,
+    academic_year_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    program_id: Optional[int] = None,
+) -> Path:
+    """Export any master module's current database records cleanly to Excel (.xlsx)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = module_type[:31]
+    headers: List[str] = []
+    rows: List[List[Any]] = []
+
+    if module_type == "faculty_master":
+        headers = ["Faculty ID", "Faculty Name", "Email", "Department", "Designation", "Employment Type", "Assigned Shift", "Working Days", "Min Hours", "Max Hours", "Active"]
+        q = db.query(Faculty)
+        if department_id:
+            q = q.filter(Faculty.department_id == department_id)
+        for f in q.order_by(Faculty.faculty_code).all():
+            rows.append([f.faculty_code, f.name, f.email or "", f.department.name if f.department else "", f.designation, f.employment_type, f.shift.name if f.shift else "", ", ".join(f.working_days or []), f.min_weekly_hours, f.max_weekly_hours, f.is_active])
+    elif module_type == "departments":
+        headers = ["Code", "Department Name", "HOD", "Description", "Active"]
+        for d in db.query(Department).all():
+            rows.append([d.code, d.name, getattr(d, "head_name", "") or "", d.description or "", d.is_active])
+    elif module_type == "program_master":
+        headers = ["Academic Year", "Department", "Program Name", "Abbreviation", "Degree Level", "Semester", "Section", "Student Strength", "Max Block Size", "Teaching Days", "Academic Window"]
+        q = db.query(Program)
+        if academic_year_id:
+            q = q.filter(Program.academic_year_id == academic_year_id)
+        if department_id:
+            q = q.filter(Program.department_id == department_id)
+        for p in q.all():
+            rows.append([p.academic_year.label if p.academic_year else "", p.department.name if p.department else "", p.name, p.abbreviation, p.degree_level, p.semester, p.section, p.student_strength, getattr(p, "max_theory_block_size", 60), p.teaching_days, p.time_slot_template.academic_window if p.time_slot_template else ""])
+    elif module_type == "teaching_scheme":
+        headers = ["Sr No", "Academic Year", "Department", "Program", "Semester", "Subject Code", "Subject Name", "Short Name", "Category", "L.", "T.", "P.", "Contact Hours", "Credit", "CIE(TH)", "CIE(PR)", "ESE(TH)", "ESE(PR)", "Total Marks"]
+        q = db.query(TeachingSchemeEntry)
+        if academic_year_id:
+            q = q.filter(TeachingSchemeEntry.academic_year_id == academic_year_id)
+        if department_id:
+            q = q.filter(TeachingSchemeEntry.department_id == department_id)
+        if program_id:
+            q = q.filter(TeachingSchemeEntry.program_id == program_id)
+        for s in q.order_by(TeachingSchemeEntry.program_id, TeachingSchemeEntry.subject_code).all():
+            rows.append([getattr(s, "sr_no", "") or "", s.academic_year.label if s.academic_year else "", s.department.code if s.department else "", s.program.abbreviation if s.program else "", s.program.semester if s.program else "", s.subject_code, s.subject_name, getattr(s, "short_name", "") or "", getattr(s, "category", "") or "", s.weekly_theory_lectures, getattr(s, "weekly_tutorials", 0), s.weekly_practical_hours, getattr(s, "contact_hours", 0.0), getattr(s, "credits", 0.0), getattr(s, "cie_theory", 0.0), getattr(s, "cie_practical", 0.0), getattr(s, "ese_theory", 0.0), getattr(s, "ese_practical", 0.0), getattr(s, "total_marks", 0.0)])
+    elif module_type == "venue_master":
+        headers = ["Venue ID", "Venue Name", "Building", "Block", "Floor", "Department", "Venue Type", "Seating Capacity", "Computer Capacity", "Sharing Permitted", "Status"]
+        for v in db.query(Venue).order_by(Venue.building, Venue.floor, Venue.venue_code).all():
+            rows.append([v.venue_code, v.name, v.building, v.block, v.floor, v.department.name if v.department else "Shared", v.venue_type, v.seating_capacity, v.computer_capacity, v.sharing_permitted, v.status])
+    elif module_type == "faculty_shift":
+        headers = ["Shift Name", "Start Time", "End Time", "Working Days", "Description", "Active"]
+        for sh in db.query(FacultyShift).all():
+            rows.append([sh.name, sh.start_time, sh.end_time, ", ".join(getattr(sh, "working_days", None) or []), sh.description or "", sh.is_active])
+    elif module_type == "faculty_allocation":
+        headers = ["Faculty ID", "Faculty Name", "Department", "Program", "Semester", "Subject Code", "Subject Name", "Subject Type", "Assigned Lectures"]
+        q = db.query(FacultySubjectAllocation)
+        if academic_year_id:
+            q = q.filter(FacultySubjectAllocation.academic_year_id == academic_year_id)
+        for a in q.all():
+            rows.append([a.faculty.faculty_code, a.faculty.name, a.faculty.department.code if a.faculty.department else "", a.scheme_entry.program.abbreviation, a.scheme_entry.program.semester, a.scheme_entry.subject_code, a.scheme_entry.subject_name, a.subject_type, a.assigned_weekly_lectures or ""])
+    elif module_type == "batches":
+        headers = ["Program", "Subject Code", "Group Kind", "Batch / Block Name", "Student Count", "Max Limit", "Assigned Faculty"]
+        for b in db.query(StudentBatch).all():
+            rows.append([f"{b.program.abbreviation} S{b.program.semester} {b.program.section}", b.scheme_entry.subject_code if b.scheme_entry else "Program-Wide", getattr(b, "group_kind", "practical_batch"), b.batch_name, b.student_count, b.max_batch_size, b.assigned_faculty.name if getattr(b, "assigned_faculty", None) else ""])
+    else:
+        raise ValueError(f"Unsupported export module: {module_type}")
+
+    ws.append(headers)
+    fill = PatternFill("solid", fgColor="1E3A8A")
+    font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = fill
+        cell.font = font
+    for r in rows:
+        ws.append(r)
+    for col in ws.columns:
+        max_len = max(len(str(c.value or "")) for c in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 48)
+
+    out_path = EXPORT_DIR / f"export_{module_type}_{uuid.uuid4().hex[:6]}.xlsx"
+    wb.save(out_path)
     return out_path

@@ -29,6 +29,7 @@ class AcademicYearIn(BaseModel):
 class DepartmentIn(BaseModel):
     code: str
     name: str
+    head_name: Optional[str] = None
     description: Optional[str] = None
     is_active: bool = True
 
@@ -37,6 +38,9 @@ class FacultyShiftIn(BaseModel):
     name: str
     start_time: str
     end_time: str
+    working_days: List[str] = Field(
+        default_factory=lambda: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    )
     description: Optional[str] = None
     is_active: bool = True
 
@@ -133,11 +137,23 @@ class TeachingSchemeEntryIn(BaseModel):
     academic_year_id: int
     department_id: int
     program_id: int
+    sr_no: Optional[str] = None
     subject_code: str
     subject_name: str
+    short_name: Optional[str] = None
+    category: Optional[str] = None
     subject_type: str
     weekly_theory_lectures: int = 0
+    weekly_tutorials: int = 0
     weekly_practical_hours: int = 0
+    contact_hours: float = 0.0
+    credits: float = 0.0
+    cie_theory: float = 0.0
+    cie_practical: float = 0.0
+    ese_theory: float = 0.0
+    ese_practical: float = 0.0
+    total_marks: float = 0.0
+    is_elective_group: bool = False
     practical_batch_required: bool = False
     lecture_duration_mins: int = 50
     practical_duration_mins: int = 100
@@ -220,9 +236,25 @@ class ColumnMappingCommitIn(BaseModel):
     module_type: str
     sheet_name: str
     column_mapping: Dict[str, str]
+    import_mode: str = "upsert"  # add_new, update_existing, upsert
     academic_year_id: Optional[int] = None
     department_id: Optional[int] = None
     program_id: Optional[int] = None
+
+
+class ReferenceSchemeCommitIn(BaseModel):
+    upload_token: str
+    academic_year_id: int
+    department_id: int
+    program_abbreviation: str
+    program_name: Optional[str] = None
+    degree_level: str = "Bachelors"
+    worksheet_name: str
+    replace_existing: bool = False
+    include_tutorials_in_theory: bool = False
+    practical_slots_per_session: int = 2
+    default_student_strength: int = 60
+    subjects: Optional[List[Dict[str, Any]]] = None  # Allows user-verified edits from preview!
 
 
 class TemplateMappingIn(BaseModel):

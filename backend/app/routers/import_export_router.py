@@ -20,11 +20,13 @@ from app.schemas import ColumnMappingCommitIn, TemplateMappingIn
 from app.services.excel_service import (
     MODULE_SCHEMAS,
     _load_dataframe,
+    export_master_data_excel,
     export_timetable_csv,
     export_timetable_pdf,
     export_timetable_standard_excel,
     find_uploaded_file,
     import_mapped_records,
+    preview_import_diff,
     read_spreadsheet_sheets,
     save_uploaded_spreadsheet,
     suggest_column_mapping,
@@ -81,6 +83,28 @@ async def upload_and_inspect_spreadsheet(
     }
 
 
+@router.post("/upload/preview-diff")
+def preview_mapped_import_diff(
+    payload: ColumnMappingCommitIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
+):
+    try:
+        path = find_uploaded_file(payload.upload_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Uploaded file expired or not found")
+    df = _load_dataframe(path, payload.sheet_name)
+    return preview_import_diff(
+        db=db,
+        module_type=payload.module_type,
+        df=df,
+        column_mapping=payload.column_mapping,
+        academic_year_id=payload.academic_year_id,
+        department_id=payload.department_id,
+        program_id=payload.program_id,
+    )
+
+
 @router.post("/upload/commit")
 def commit_mapped_import(
     payload: ColumnMappingCommitIn,
@@ -101,6 +125,7 @@ def commit_mapped_import(
         academic_year_id=payload.academic_year_id,
         department_id=payload.department_id,
         program_id=payload.program_id,
+        import_mode=payload.import_mode,
     )
     record_audit(
         db,
@@ -108,9 +133,25 @@ def commit_mapped_import(
         "EXCEL_IMPORT",
         payload.module_type,
         payload.upload_id,
-        {"imported": result["imported"], "updated": result["updated"], "errors": result["error_count"]},
+        {"mode": payload.import_mode, "imported": result["imported"], "updated": result["updated"], "errors": result["error_count"]},
     )
     return result
+
+
+@router.get("/export-master/{module_type}")
+def download_master_data_excel(
+    module_type: str,
+    academic_year_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    program_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        path = export_master_data_excel(db, module_type, academic_year_id, department_id, program_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return FileResponse(path=str(path), filename=f"{module_type}_export.xlsx")
 
 
 @router.get("/sample-sheet/{module_type}")

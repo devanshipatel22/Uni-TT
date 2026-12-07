@@ -1,5 +1,7 @@
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from pathlib import Path
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.auth import (
@@ -7,21 +9,35 @@ from app.auth import (
     ROLE_DEPARTMENT_ADMIN,
     ROLE_SUPER_ADMIN,
     get_current_user,
+    record_audit,
     require_roles,
 )
 from app.database import get_db
-from app.models import Faculty, Program, StudentBatch, TeachingSchemeEntry, User
+from app.models import (
+    Faculty,
+    Program,
+    StudentBatch,
+    TeachingSchemeEntry,
+    TeachingSchemeUpload,
+    TimetableSlot,
+    User,
+)
 from app.schemas import (
     BatchGenerationIn,
     BatchUpdateIn,
     BlockFacultyAssignIn,
     ProgramBlockBifurcationIn,
+    ReferenceSchemeCommitIn,
     TeachingSchemeEntryIn,
 )
 from app.services.batch_service import (
     generate_and_save_batches,
     generate_program_theory_blocks,
     requires_batch_bifurcation,
+)
+from app.services.reference_scheme_service import (
+    commit_reference_teaching_scheme,
+    save_and_inspect_reference_workbook,
 )
 
 router = APIRouter(prefix="/api/schemes", tags=["Teaching Schemes & Batches"])
@@ -50,15 +66,36 @@ def list_teaching_schemes(
         {
             "id": e.id,
             "academic_year_id": e.academic_year_id,
+            "academic_year_label": e.academic_year.label if e.academic_year else "",
             "department_id": e.department_id,
             "department_code": e.department.code if e.department else "",
+            "department_name": e.department.name if e.department else "",
             "program_id": e.program_id,
+            "program_abbreviation": e.program.abbreviation if e.program else "",
+            "semester": e.program.semester if e.program else 1,
             "program_label": f"{e.program.abbreviation} Sem {e.program.semester} {e.program.section}",
+            "sr_no": getattr(e, "sr_no", None),
             "subject_code": e.subject_code,
             "subject_name": e.subject_name,
+            "short_name": getattr(e, "short_name", None),
+            "category": getattr(e, "category", None),
             "subject_type": e.subject_type,
             "weekly_theory_lectures": e.weekly_theory_lectures,
+            "weekly_tutorials": getattr(e, "weekly_tutorials", 0) or 0,
             "weekly_practical_hours": e.weekly_practical_hours,
+            "contact_hours": getattr(e, "contact_hours", 0.0) or 0.0,
+            "credits": getattr(e, "credits", 0.0) or 0.0,
+            "cie_theory": getattr(e, "cie_theory", 0.0) or 0.0,
+            "cie_practical": getattr(e, "cie_practical", 0.0) or 0.0,
+            "ese_theory": getattr(e, "ese_theory", 0.0) or 0.0,
+            "ese_practical": getattr(e, "ese_practical", 0.0) or 0.0,
+            "total_marks": getattr(e, "total_marks", 0.0) or 0.0,
+            "is_elective_group": bool(getattr(e, "is_elective_group", False)),
+            "upload_id": getattr(e, "upload_id", None),
+            "formula_warnings": getattr(e, "formula_warnings", None) or [],
+            "created_by": getattr(e, "created_by", None),
+            "updated_by": getattr(e, "updated_by", None),
+            "updated_at": getattr(e, "updated_at", None),
             "practical_batch_required": e.practical_batch_required,
             "lecture_duration_mins": e.lecture_duration_mins,
             "practical_duration_mins": e.practical_duration_mins,
@@ -166,24 +203,38 @@ def update_scheme_entry(
     entry = db.query(TeachingSchemeEntry).filter(TeachingSchemeEntry.id == entry_id).first()
     if not entry:
         raise HTTPException(status_code=404, detail="Teaching scheme entry not found")
+    old_l = entry.weekly_theory_lectures
+    old_p = entry.weekly_practical_hours
     for k, v in payload.model_dump().items():
         setattr(entry, k, v)
+    entry.updated_by = current_user.username
     db.commit()
     db.refresh(entry)
-    return entry
+    tt_refs = db.query(TimetableSlot).filter(TimetableSlot.teaching_scheme_entry_id == entry_id).count()
+    needs_regen = tt_refs > 0 and (old_l != entry.weekly_theory_lectures or old_p != entry.weekly_practical_hours)
+    record_audit(db, current_user, "UPDATE_SUBJECT", "TeachingSchemeEntry", str(entry.id), {"subject_code": entry.subject_code, "needs_regeneration": needs_regen})
+    return {"id": entry.id, "subject_code": entry.subject_code, "timetable_needs_regeneration": needs_regen}
 
 
 @router.delete("/{entry_id}")
 def delete_scheme_entry(
     entry_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN])),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
 ):
     entry = db.query(TeachingSchemeEntry).filter(TeachingSchemeEntry.id == entry_id).first()
     if not entry:
         raise HTTPException(status_code=404, detail="Teaching scheme entry not found")
+    tt_cnt = db.query(TimetableSlot).filter(TimetableSlot.teaching_scheme_entry_id == entry_id).count()
+    if tt_cnt > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete subject '{entry.subject_code}': {tt_cnt} timetable slots reference it. Remove from active timetables first.",
+        )
+    scode = entry.subject_code
     db.delete(entry)
     db.commit()
+    record_audit(db, current_user, "DELETE_SUBJECT", "TeachingSchemeEntry", str(entry_id), {"subject_code": scode})
     return {"deleted": True}
 
 
@@ -346,3 +397,156 @@ def manually_update_batches(
         created.append(b)
     db.commit()
     return [{"id": b.id, "batch_name": b.batch_name, "student_count": b.student_count} for b in created]
+
+
+@router.put("/batches/{batch_id}")
+def update_single_batch_or_block(
+    batch_id: int,
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
+):
+    b = db.query(StudentBatch).filter(StudentBatch.id == batch_id).first()
+    if not b:
+        raise HTTPException(status_code=404, detail="Batch/Block not found")
+    if "batch_name" in payload:
+        b.batch_name = str(payload["batch_name"])
+    if "student_count" in payload:
+        b.student_count = int(payload["student_count"])
+    if "max_batch_size" in payload:
+        b.max_batch_size = int(payload["max_batch_size"])
+    if "assigned_faculty_id" in payload:
+        b.assigned_faculty_id = payload["assigned_faculty_id"] or None
+    b.is_manual_override = True
+    db.commit()
+    db.refresh(b)
+    record_audit(db, current_user, "UPDATE_BATCH", "StudentBatch", str(b.id), payload)
+    return {"id": b.id, "batch_name": b.batch_name, "student_count": b.student_count, "max_batch_size": b.max_batch_size}
+
+
+# --- Module 2 & 3: Reference Teaching Scheme Excel Upload & Dashboard ---
+@router.post("/reference/inspect")
+async def inspect_reference_teaching_scheme(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
+):
+    content = await file.read()
+    try:
+        return save_and_inspect_reference_workbook(file.filename or "teaching_scheme.xlsx", content)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse teaching scheme workbook: {exc}")
+
+
+@router.post("/reference/commit")
+def commit_reference_teaching_scheme_endpoint(
+    payload: ReferenceSchemeCommitIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
+):
+    try:
+        return commit_reference_teaching_scheme(
+            db=db,
+            upload_token=payload.upload_token,
+            academic_year_id=payload.academic_year_id,
+            department_id=payload.department_id,
+            program_abbreviation=payload.program_abbreviation,
+            program_name=payload.program_name,
+            degree_level=payload.degree_level,
+            worksheet_name=payload.worksheet_name,
+            replace_existing=payload.replace_existing,
+            include_tutorials_in_theory=payload.include_tutorials_in_theory,
+            practical_slots_per_session=payload.practical_slots_per_session,
+            default_student_strength=payload.default_student_strength,
+            edited_subjects=payload.subjects,
+            current_user=current_user,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/reference/uploads")
+def list_reference_uploads(
+    academic_year_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(TeachingSchemeUpload)
+    if academic_year_id:
+        q = q.filter(TeachingSchemeUpload.academic_year_id == academic_year_id)
+    if department_id:
+        q = q.filter(TeachingSchemeUpload.department_id == department_id)
+    return [
+        {
+            "id": u.id,
+            "academic_year_id": u.academic_year_id,
+            "department_id": u.department_id,
+            "program_abbreviation": u.program_abbreviation,
+            "university_name": u.university_name,
+            "college_name": u.college_name,
+            "department_label": u.department_label,
+            "program_label": u.program_label,
+            "effective_from": u.effective_from,
+            "worksheet_name": u.worksheet_name,
+            "original_filename": u.original_filename,
+            "uploaded_by": u.uploaded_by,
+            "uploaded_at": u.uploaded_at,
+            "summary": u.summary_json,
+        }
+        for u in q.order_by(TeachingSchemeUpload.uploaded_at.desc()).all()
+    ]
+
+
+@router.get("/reference/uploads/{upload_id}/download")
+def download_reference_upload(
+    upload_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    u = db.query(TeachingSchemeUpload).filter(TeachingSchemeUpload.id == upload_id).first()
+    if not u or not Path(u.file_path).exists():
+        raise HTTPException(status_code=404, detail="Original uploaded file not found")
+    return FileResponse(path=u.file_path, filename=u.original_filename)
+
+
+@router.get("/dashboard")
+def get_teaching_scheme_dashboard(
+    academic_year_id: int,
+    department_id: Optional[int] = None,
+    program_abbreviation: Optional[str] = None,
+    semester: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(TeachingSchemeEntry).filter(TeachingSchemeEntry.academic_year_id == academic_year_id)
+    eff_dept = current_user.department_id if (current_user.role == ROLE_DEPARTMENT_ADMIN and current_user.department_id) else department_id
+    if eff_dept:
+        q = q.filter(TeachingSchemeEntry.department_id == eff_dept)
+    entries = q.all()
+
+    if program_abbreviation:
+        entries = [e for e in entries if e.program and e.program.abbreviation == program_abbreviation]
+    if semester:
+        entries = [e for e in entries if e.program and e.program.semester == semester]
+
+    total_lectures = sum(e.weekly_theory_lectures or 0 for e in entries)
+    total_tutorials = sum(getattr(e, "weekly_tutorials", 0) or 0 for e in entries)
+    total_practicals = sum(e.weekly_practical_hours or 0 for e in entries)
+    total_contact = round(sum(getattr(e, "contact_hours", 0.0) or 0.0 for e in entries), 1)
+    total_credits = round(sum(getattr(e, "credits", 0.0) or 0.0 for e in entries), 1)
+
+    semesters_avail = sorted({e.program.semester for e in entries if e.program})
+    programs_avail = sorted({e.program.abbreviation for e in entries if e.program})
+
+    return {
+        "total_subjects": len(entries),
+        "total_lecture_requirements": total_lectures,
+        "total_tutorial_requirements": total_tutorials,
+        "total_practical_requirements": total_practicals,
+        "total_contact_hours": total_contact,
+        "total_credits": total_credits,
+        "available_semesters": semesters_avail,
+        "available_programs": programs_avail,
+    }

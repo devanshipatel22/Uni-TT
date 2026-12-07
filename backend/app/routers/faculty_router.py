@@ -11,7 +11,7 @@ from app.auth import (
     require_roles,
 )
 from app.database import get_db
-from app.models import Faculty, FacultySubjectAllocation, User
+from app.models import Faculty, FacultySubjectAllocation, TimetableSlot, User
 from app.schemas import FacultyAllocationIn, FacultyIn
 from app.services.workload_service import calculate_workload_targets
 
@@ -71,6 +71,7 @@ def create_faculty(
     db.commit()
     db.refresh(f)
     record_audit(db, current_user, "CREATE_FACULTY", "Faculty", str(f.id), {"faculty_code": f.faculty_code})
+    db.refresh(f)
     return f
 
 
@@ -84,9 +85,15 @@ def update_faculty(
     f = db.query(Faculty).filter(Faculty.id == faculty_id).first()
     if not f:
         raise HTTPException(status_code=404, detail="Faculty not found")
+    dup = db.query(Faculty).filter(Faculty.id != faculty_id, Faculty.faculty_code == payload.faculty_code).first()
+    if dup:
+        raise HTTPException(status_code=400, detail="Another faculty member already uses this Faculty ID")
+    old = {"faculty_code": f.faculty_code, "name": f.name, "department_id": f.department_id, "shift_id": f.shift_id}
     for k, v in payload.model_dump().items():
         setattr(f, k, v)
     db.commit()
+    db.refresh(f)
+    record_audit(db, current_user, "UPDATE_FACULTY", "Faculty", str(f.id), {"old": old, "new": {"faculty_code": f.faculty_code, "name": f.name, "department_id": f.department_id, "shift_id": f.shift_id}})
     db.refresh(f)
     return f
 
@@ -94,14 +101,28 @@ def update_faculty(
 @router.delete("/{faculty_id}")
 def delete_faculty(
     faculty_id: int,
+    soft_deactivate: bool = False,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN])),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
 ):
     f = db.query(Faculty).filter(Faculty.id == faculty_id).first()
     if not f:
         raise HTTPException(status_code=404, detail="Faculty not found")
+    tt_cnt = db.query(TimetableSlot).filter(TimetableSlot.faculty_id == faculty_id).count()
+    alloc_cnt = db.query(FacultySubjectAllocation).filter(FacultySubjectAllocation.faculty_id == faculty_id).count()
+    if (tt_cnt + alloc_cnt) > 0:
+        if soft_deactivate:
+            f.is_active = False
+            db.commit()
+            record_audit(db, current_user, "DEACTIVATE_FACULTY", "Faculty", str(faculty_id), {"name": f.name})
+            return {"deactivated": True, "deleted": False}
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete faculty '{f.name}': {alloc_cnt} subject allocations and {tt_cnt} timetable slots depend on this faculty. Deactivate instead.",
+        )
     db.delete(f)
     db.commit()
+    record_audit(db, current_user, "DELETE_FACULTY", "Faculty", str(faculty_id), {"name": f.name})
     return {"deleted": True}
 
 
@@ -167,6 +188,37 @@ def create_allocation(
     alloc = FacultySubjectAllocation(**payload.model_dump())
     db.add(alloc)
     db.commit()
+    db.refresh(alloc)
+    return alloc
+
+
+@router.put("/allocations/{alloc_id}")
+def update_allocation(
+    alloc_id: int,
+    payload: FacultyAllocationIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([ROLE_SUPER_ADMIN, ROLE_COORDINATOR])),
+):
+    alloc = db.query(FacultySubjectAllocation).filter(FacultySubjectAllocation.id == alloc_id).first()
+    if not alloc:
+        raise HTTPException(status_code=404, detail="Allocation not found")
+    dup = (
+        db.query(FacultySubjectAllocation)
+        .filter(
+            FacultySubjectAllocation.id != alloc_id,
+            FacultySubjectAllocation.faculty_id == payload.faculty_id,
+            FacultySubjectAllocation.teaching_scheme_entry_id == payload.teaching_scheme_entry_id,
+            FacultySubjectAllocation.subject_type == payload.subject_type,
+        )
+        .first()
+    )
+    if dup:
+        raise HTTPException(status_code=400, detail="Duplicate faculty subject allocation")
+    for k, v in payload.model_dump().items():
+        setattr(alloc, k, v)
+    db.commit()
+    db.refresh(alloc)
+    record_audit(db, current_user, "UPDATE_ALLOCATION", "FacultySubjectAllocation", str(alloc.id), payload.model_dump())
     db.refresh(alloc)
     return alloc
 

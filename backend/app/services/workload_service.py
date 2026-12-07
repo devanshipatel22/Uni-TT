@@ -32,7 +32,7 @@ def compute_scheme_total_units(
     num_batches: int = 1,
     num_theory_blocks: int = 1,
 ) -> Dict[str, float]:
-    theory_units = float(scheme.weekly_theory_lectures or 0) * max(1, num_theory_blocks)
+    theory_units = float((scheme.weekly_theory_lectures or 0) + (getattr(scheme, "weekly_tutorials", 0) or 0)) * max(1, num_theory_blocks)
     practical_sessions = 0
     if scheme.weekly_practical_hours and scheme.weekly_practical_hours > 0:
         slots_per_session = max(1, scheme.practical_slots_per_session or 2)

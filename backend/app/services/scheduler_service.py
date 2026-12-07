@@ -108,7 +108,14 @@ def _build_tasks_for_programs(
 
             # 1. Theory / Tutorial / Project tasks (supports Theory Block bifurcation & per-block faculty assignment)
             theory_count = int(scheme.weekly_theory_lectures or 0)
+            tut_count = int(getattr(scheme, "weekly_tutorials", 0) or 0)
+            session_specs = []
             if theory_count > 0:
+                session_specs.append(("Project" if scheme.subject_type == "Project" else ("Tutorial" if scheme.subject_type == "Tutorial" else "Theory"), theory_count))
+            if tut_count > 0:
+                session_specs.append(("Tutorial", tut_count))
+
+            for sess_kind, sess_cnt in session_specs:
                 t_batches: List[Optional[StudentBatch]] = (
                     theory_blocks
                     if theory_blocks
@@ -127,21 +134,21 @@ def _build_tasks_for_programs(
                         and v.seating_capacity >= req_cap
                         and (v.department_id is None or v.department_id == prog.department_id or v.sharing_permitted)
                     ]
-                    locked_list = list(locked_slots_by_key.get((prog.id, scheme.id, "Theory", batch.id if batch else None), []))
+                    locked_list = list(locked_slots_by_key.get((prog.id, scheme.id, sess_kind, batch.id if batch else None), []))
                     b_lbl = f" [{batch.batch_name}]" if batch else ""
-                    for idx in range(theory_count):
+                    for idx in range(sess_cnt):
                         locked_item = locked_list.pop(0) if locked_list else None
                         task = SessionTask(
                             task_id=tid,
                             program=prog,
                             scheme=scheme,
-                            session_type="Tutorial" if scheme.subject_type == "Tutorial" else ("Project" if scheme.subject_type == "Project" else "Theory"),
+                            session_type=sess_kind,
                             duration_slots=1,
                             batch=batch,
                             student_count=req_cap,
                             eligible_faculty_ids=[f.id for f in block_facs],
                             eligible_venue_ids=[v.id for v in eligible_venues],
-                            label=f"{prog.abbreviation} S{prog.semester} {scheme.subject_code} Theory{b_lbl} #{idx + 1}",
+                            label=f"{prog.abbreviation} S{prog.semester} {scheme.subject_code} {sess_kind}{b_lbl} #{idx + 1}",
                         )
                         if locked_item:
                             task.locked_assignment = {

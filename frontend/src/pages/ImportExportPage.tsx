@@ -19,7 +19,10 @@ export default function ImportExportPage({ academicYearId, departmentId }: { aca
   const [inspection, setInspection] = useState<any>(null);
   const [selectedSheet, setSelectedSheet] = useState("");
   const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [importMode, setImportMode] = useState<"add_new" | "update_existing" | "upsert">("upsert");
+  const [diffPreview, setDiffPreview] = useState<any>(null);
   const [importResult, setImportResult] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
 
   // University Template Upload
   const [templates, setTemplates] = useState<any[]>([]);
@@ -54,20 +57,47 @@ export default function ImportExportPage({ academicYearId, departmentId }: { aca
     const firstSheet = res.data.sheets[0];
     setSelectedSheet(firstSheet);
     setMapping(res.data.suggested_mappings[firstSheet] || {});
+    setDiffPreview(null);
     setImportResult(null);
+  };
+
+  const handlePreviewDiff = async () => {
+    if (!inspection) return;
+    setBusy(true);
+    try {
+      const res = await api.post("/import-export/upload/preview-diff", {
+        upload_id: inspection.upload_id,
+        module_type: moduleType,
+        sheet_name: selectedSheet,
+        column_mapping: mapping,
+        import_mode: importMode,
+        academic_year_id: academicYearId,
+        department_id: departmentId || undefined,
+      });
+      setDiffPreview(res.data);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleCommit = async () => {
     if (!inspection) return;
-    const res = await api.post("/import-export/upload/commit", {
-      upload_id: inspection.upload_id,
-      module_type: moduleType,
-      sheet_name: selectedSheet,
-      column_mapping: mapping,
-      academic_year_id: academicYearId,
-      department_id: departmentId || undefined,
-    });
-    setImportResult(res.data);
+    setBusy(true);
+    try {
+      const res = await api.post("/import-export/upload/commit", {
+        upload_id: inspection.upload_id,
+        module_type: moduleType,
+        sheet_name: selectedSheet,
+        column_mapping: mapping,
+        import_mode: importMode,
+        academic_year_id: academicYearId,
+        department_id: departmentId || undefined,
+      });
+      setImportResult(res.data);
+      setDiffPreview(null);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleUploadTemplate = async (e: React.FormEvent) => {
@@ -137,11 +167,20 @@ export default function ImportExportPage({ academicYearId, departmentId }: { aca
                 <select value={selectedSheet} onChange={(e) => {
                   setSelectedSheet(e.target.value);
                   setMapping(inspection.suggested_mappings[e.target.value] || {});
+                  setDiffPreview(null);
                 }} className="border rounded-lg px-3 py-1.5 text-sm">
                   {inspection.sheets.map((s: string) => <option key={s} value={s}>{s} ({inspection.row_counts[s]} rows)</option>)}
                 </select>
               </div>
-              <div className="text-xs text-slate-500 mt-4">Map your spreadsheet columns to system fields below (auto-suggested):</div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Import Mode</label>
+                <select value={importMode} onChange={(e) => setImportMode(e.target.value as any)} className="border rounded-lg px-3 py-1.5 text-sm font-semibold bg-white">
+                  <option value="upsert">Add New & Update Existing</option>
+                  <option value="add_new">Add New Records Only</option>
+                  <option value="update_existing">Update Existing Records Only</option>
+                </select>
+              </div>
+              <div className="text-xs text-slate-500 mt-4">Map your spreadsheet columns to system fields below:</div>
             </div>
 
             <div className="grid md:grid-cols-3 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
@@ -167,9 +206,54 @@ export default function ImportExportPage({ academicYearId, departmentId }: { aca
               })}
             </div>
 
-            <button onClick={handleCommit} className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-sm font-semibold">
-              Validate & Import Records into Database
-            </button>
+            <div className="flex flex-wrap gap-3">
+              <button onClick={handlePreviewDiff} disabled={busy} className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-sm font-semibold disabled:opacity-50">
+                {busy ? "Checking..." : "Preview Changes (Compare Existing vs New)"}
+              </button>
+              <button onClick={handleCommit} disabled={busy} className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-sm font-semibold disabled:opacity-50">
+                {busy ? "Importing..." : "Confirm & Import Records"}
+              </button>
+            </div>
+
+            {diffPreview && (
+              <div className="border border-blue-200 bg-blue-50/40 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-sm text-slate-900">
+                    Update Comparison Preview: {diffPreview.summary.create} New · {diffPreview.summary.update} Updates · {diffPreview.summary.unchanged} Unchanged
+                  </div>
+                  <div className="flex gap-2">
+                    <button onClick={() => setDiffPreview(null)} className="px-3 py-1 border rounded bg-white text-xs font-semibold">Cancel</button>
+                    <button onClick={handleCommit} className="px-3 py-1 bg-emerald-700 text-white rounded text-xs font-semibold">Confirm Update</button>
+                  </div>
+                </div>
+                <div className="max-h-60 overflow-y-auto bg-white border rounded-lg">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-100 text-left">
+                      <tr><th className="p-2">Key / ID</th><th className="p-2">Action</th><th className="p-2">Field</th><th className="p-2">Existing Value</th><th className="p-2">New Value</th></tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {diffPreview.items.flatMap((it: any) =>
+                        it.changes.length > 0
+                          ? it.changes.map((c: any, ci: number) => (
+                              <tr key={`${it.key}-${ci}`}>
+                                <td className="p-2 font-mono font-bold">{it.key}</td>
+                                <td className="p-2"><span className={`px-1.5 py-0.5 rounded font-semibold ${it.action === "CREATE" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>{it.action}</span></td>
+                                <td className="p-2 font-semibold">{c.field}</td>
+                                <td className="p-2 text-slate-500">{c.existing}</td>
+                                <td className="p-2 font-semibold text-blue-800">{c.new}</td>
+                              </tr>
+                            ))
+                          : [
+                              <tr key={it.key} className="text-slate-400">
+                                <td className="p-2 font-mono">{it.key}</td><td className="p-2">UNCHANGED</td><td colSpan={3} className="p-2">No changes</td>
+                              </tr>,
+                            ]
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
