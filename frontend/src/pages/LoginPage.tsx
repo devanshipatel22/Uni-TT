@@ -35,7 +35,7 @@ export default function LoginPage({ onLogin }: Props) {
       onLogin(res.data.access_token, res.data.user);
     } catch (err: any) {
       if (!err.response || err.response.status >= 502) {
-        setError("Cannot reach backend API server on port 8010. Please ensure the backend server is running.");
+        setError("Cannot reach backend API server. If hosted on Render free tier, it may be waking up (wait 20–30s and retry).");
       } else {
         setError(err.response?.data?.detail || "Login failed");
       }

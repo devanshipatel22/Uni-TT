@@ -1,10 +1,16 @@
 import axios from "axios";
 
 const rawBaseUrl = import.meta.env.VITE_API_URL as string | undefined;
-const baseURL = rawBaseUrl ? rawBaseUrl.replace(/\/+$/, "") : "/api";
+const PROD_BACKEND_URL = "https://uni-tt-backend.onrender.com/api";
+const baseURL = rawBaseUrl
+  ? rawBaseUrl.replace(/\/+$/, "")
+  : import.meta.env.DEV
+  ? "/api"
+  : PROD_BACKEND_URL;
 
 const api = axios.create({
   baseURL,
+  timeout: 60000,
 });
 
 api.interceptors.request.use((config) => {
